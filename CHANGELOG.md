@@ -2,6 +2,57 @@
 
 All notable changes to ViewCam Studio (desktop).
 
+## [1.2.2] — 2026-08-08
+
+First release since 1.0.8. It carries everything developed across the
+unreleased 1.1.x and 1.2.x line, so the jump is large: two-way audio is the
+headline, alongside substantial Windows reliability work.
+
+### New — two-way audio
+- **Phone microphone → desktop.** The phone's mic arrives as a system input
+  called **"ViewCam Microphone"**, selectable in Meet, Zoom, OBS or anything
+  else, so one device provides both camera and mic.
+- **Desktop audio → phone.** System audio is captured and sent to the phone's
+  speaker, with the option to keep playing locally at the same time.
+- **Opus over a dedicated UDP channel.** Audio rides its own UDP socket rather
+  than the TCP video stream, so it can never stall behind a video frame or a
+  TCP retransmit. A lost datagram costs 10–20 ms that the jitter buffer
+  absorbs. Ports are negotiated in the HELLO/CONTROL handshake, and datagrams
+  from anyone but the connected peer are dropped.
+- **Adaptive jitter buffer** on the microphone uplink, sized to the link
+  instead of a fixed delay.
+- **Live microphone stats** on the Sources page.
+- On Windows, the loopback device is named explicitly and links to the
+  VB-CABLE installer when it is missing.
+
+### New — anonymous usage analytics
+- The desktop app now reports anonymous usage so we can see how many people
+  use ViewCam, on which platforms and versions, in which countries, and where
+  it fails — none of which a self-distributed desktop app otherwise reveals.
+- Collected: a random per-install identifier, app version, platform, distro,
+  architecture, language, country (resolved from IP at collection time), and
+  counters for launches, sessions, feature use and errors.
+- Never collected: video, audio, images, file paths, hostnames, IP addresses,
+  or the names of devices on your network.
+
+### Improved — Windows reliability
+- Networking and the whole frame pipeline (decode → transforms → virtual
+  camera) run off the GUI thread with latest-wins backpressure, fixing
+  disconnects and unresponsive controls while a call app consumes the camera.
+- H.264 on Windows via the bundled FFmpeg (LGPL) runtime.
+- Auto-reconnect is persistent with exponential backoff and reconnects
+  immediately when the phone's beacon reappears.
+- Outgoing audio writes are marshalled onto the network thread, so they can no
+  longer interleave with control writes and corrupt the outgoing stream.
+
+### Fixed
+- Log messages are flushed as they are written, so a crash no longer truncates
+  the tail of the log — the part that explains the crash.
+
+### Pro
+- Advanced audio controls are gated behind Pro. Volume and local playback stay
+  free.
+
 ## [1.0.8] — 2026-07-27
 
 ### Windows build (first published 2026-07-29)
