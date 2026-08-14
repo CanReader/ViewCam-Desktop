@@ -2,6 +2,26 @@
 
 All notable changes to ViewCam Studio (desktop).
 
+## [1.2.3] — 2026-08-14
+
+### Fixed
+- **Linux: a system FFmpeg upgrade could break an already-installed ViewCam.**
+  The Linux build linked H.264 decode against the system's FFmpeg instead of
+  bundling it (Windows already bundled its FFmpeg DLLs). When a distro
+  upgraded FFmpeg to a new major version, the SONAME it exposes changes (e.g.
+  `libavcodec.so.62` → `.so.63`), which the installed ViewCam couldn't resolve
+  and failed to launch. FFmpeg's runtime libraries are now bundled the same
+  way Qt already is, so ViewCam no longer depends on the system's FFmpeg
+  staying at a fixed ABI.
+- **The self-updater could leave you on a broken version with no way back.**
+  If a downloaded update failed to start, the updater used to activate it
+  first and only roll back after multiple failed relaunches — during which
+  your working install was already replaced. It now verifies a new version
+  actually boots *before* switching to it, so a bad update can no longer
+  replace a working install, even briefly. On a verify failure you're kept on
+  your current version and shown a system error dialog explaining what
+  happened.
+
 ## [1.2.2] — 2026-08-08
 
 ### New — anonymous usage analytics
