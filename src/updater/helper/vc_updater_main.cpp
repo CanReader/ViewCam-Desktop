@@ -16,12 +16,22 @@
 //
 // Behavior (brief §5):
 //   1. wait for parentPid to exit (bounded)
-//   2. activate: repoint <root>/current -> versions/<new> atomically
-//   3. write current/.pending-verify, relaunch newVersion with
-//      --just-updated <new>
-//   4. on a failed/looping launch (sentinel still set after N attempts):
-//      roll back current -> old version, log it
-//   5. prune versions beyond the newest 2
+//   2. VERIFY FIRST: write versions/<new>/.pending-verify, launch the new
+//      version directly from its own version dir (current is NOT touched
+//      yet) with --just-updated <new>, and give it N bounded attempts to
+//      clear the sentinel.
+//   3. only on a verified clean boot: activate <root>/current -> versions/<new>
+//   4. if verification never clears the sentinel: current is left exactly as
+//      it was (old version keeps running — it was never swapped out), log
+//      it, show a native error dialog (best-effort), and relaunch the old
+//      version so the user is never left without a working app.
+//   5. prune versions beyond the newest 2 (only reached on success)
+//
+// Activating only AFTER a successful verify (rather than activate-then-
+// verify-then-maybe-rollback) means a bad build — missing shared lib, bad
+// extraction, whatever — can never leave `current` pointed at something
+// broken, even transiently. The install the user is already running is
+// never touched unless the new one proves it can boot.
 // Idempotent + safe to re-run. Everything logged to <root>/update.log.
 // ──────────────────────────────────────────────────────────────────────────
 
@@ -34,6 +44,7 @@
 #include <QFileInfo>
 #include <QProcess>
 #include <QSet>
+#include <QStandardPaths>
 #include <QString>
 #include <QStringList>
 #include <QThread>
@@ -157,6 +168,40 @@ bool launchApp(const QString &versionDir, const QString &ver) {
     return ok;
 }
 
+// Best-effort native error dialog. vc-updater stays QtCore-only on purpose
+// (see InstallLayout.h — "so the standalone helper can link it too"): it must
+// keep working even when the app's own GUI stack can't load, so we shell out
+// to whatever's already on the desktop rather than link Qt Gui/Widgets
+// ourselves (which would reintroduce the exact class of "helper can't start
+// either" risk we're trying to protect against). Silently no-ops (besides the
+// log line) if none of these are installed — update.log always has the detail.
+void showErrorBox(const QString &title, const QString &text) {
+#if defined(Q_OS_WIN)
+    MessageBoxW(nullptr, reinterpret_cast<const wchar_t *>(text.utf16()),
+                reinterpret_cast<const wchar_t *>(title.utf16()),
+                MB_OK | MB_ICONERROR);
+#else
+    const QList<QStringList> candidates = {
+        {QStringLiteral("zenity"), QStringLiteral("--error"),
+         QStringLiteral("--title"), title, QStringLiteral("--text"), text},
+        {QStringLiteral("kdialog"), QStringLiteral("--title"), title,
+         QStringLiteral("--error"), text},
+        {QStringLiteral("notify-send"), QStringLiteral("-u"), QStringLiteral("critical"),
+         title, text},
+    };
+    for (const QStringList &cmd : candidates) {
+        if (QStandardPaths::findExecutable(cmd.first()).isEmpty())
+            continue;
+        if (QProcess::startDetached(cmd.first(), cmd.mid(1))) {
+            logLine(QStringLiteral("error dialog shown via %1").arg(cmd.first()));
+            return;
+        }
+    }
+    logLine(QStringLiteral("no dialog tool (zenity/kdialog/notify-send) found — "
+                           "error not shown graphically, see update.log"));
+#endif
+}
+
 // Keep the newest kKeepVersions version dirs; always pin the active version and
 // its rollback target so they're never pruned even if older than the cutoff.
 // "Newest" = highest QVersionNumber.
@@ -219,25 +264,12 @@ int main(int argc, char *argv[]) {
 
     const QString newVer = QFileInfo(newVersionDir).fileName();
 
-    // 2) Activate: repoint current -> versions/<new>.
-    QString actErr;
-    if (!vcam::activateVersion(root, newVer, &actErr)) {
-        logLine(QStringLiteral("activation failed: %1 — aborting, no swap").arg(actErr));
-        return 1;
-    }
-    logLine(QStringLiteral("activated current -> %1").arg(newVer));
-
-    // Record the rollback target so a later run (or the next launch) knows it.
-    if (!oldVersionDir.isEmpty()) {
-        QFile pf(QDir(root).absoluteFilePath(vcam::previousLinkName()));
-        if (pf.open(QIODevice::WriteOnly | QIODevice::Truncate)) {
-            pf.write(oldVersionDir.toUtf8());
-            pf.close();
-        }
-    }
-
-    // 3) First-run sentinel + bounded relaunch loop. The app deletes
-    //    .pending-verify on a successful start (main.cpp).
+    // 2) VERIFY FIRST: bounded relaunch loop against the new version's OWN
+    //    dir, via its sentinel. `current` is not touched yet — launchApp()
+    //    takes an explicit versionDir, not the `current` symlink, so this
+    //    exercises the exact bits about to be activated without putting the
+    //    running install at risk. The app deletes .pending-verify on a
+    //    successful start (main.cpp).
     bool started = false;
     int attempt = readAttempts(newVersionDir);
     while (attempt < kMaxLaunchTries) {
@@ -266,34 +298,65 @@ int main(int argc, char *argv[]) {
                     .arg(attempt).arg(kSettleMs));
     }
 
-    // 4) Rollback if the new version never confirmed a clean start.
+    // 4) Verification failed — `current` was never touched, so whatever the
+    //    user was already running is untouched too. Just clean up the failed
+    //    candidate's state, mark the loop guard, tell the user, and bring the
+    //    still-current (old) version back up.
     if (!started) {
-        logLine(QStringLiteral("new version %1 failed to start after %2 attempts")
+        logLine(QStringLiteral("new version %1 failed to start after %2 attempts — "
+                               "current left untouched, NOT activating")
                     .arg(newVer).arg(kMaxLaunchTries));
-        if (!oldVersionDir.isEmpty() &&
-            QFileInfo(QDir(oldVersionDir).absoluteFilePath(vcam::appExeName())).exists()) {
-            const QString oldVer = QFileInfo(oldVersionDir).fileName();
-            QString rbErr;
-            if (vcam::activateVersion(root, oldVer, &rbErr)) {
-                logLine(QStringLiteral("ROLLED BACK current -> %1").arg(oldVer));
-                writeAttempts(newVersionDir, 0);  // reset so a manual retry is possible
-                QFile::remove(QDir(newVersionDir).absoluteFilePath(vcam::pendingVerifyName()));
-                // Loop guard: mark this version as launch-failed so the app won't
-                // auto-apply it again (which would roll back → re-check → loop).
-                QFile ff(QDir(root).absoluteFilePath(vcam::failedVersionName()));
-                if (ff.open(QIODevice::WriteOnly | QIODevice::Truncate)) {
-                    ff.write(newVer.toUtf8());
-                    ff.close();
-                }
-                launchApp(oldVersionDir, oldVer);  // bring the working version back up
-            } else {
-                logLine(QStringLiteral("rollback activation FAILED: %1").arg(rbErr));
-            }
+        writeAttempts(newVersionDir, 0);  // reset so a manual retry is possible
+        QFile::remove(QDir(newVersionDir).absoluteFilePath(vcam::pendingVerifyName()));
+
+        // Loop guard: mark this version as launch-failed so the app won't
+        // auto-apply it again (which would just repeat this every launch).
+        QFile ff(QDir(root).absoluteFilePath(vcam::failedVersionName()));
+        if (ff.open(QIODevice::WriteOnly | QIODevice::Truncate)) {
+            ff.write(newVer.toUtf8());
+            ff.close();
+        }
+
+        showErrorBox(
+            QStringLiteral("ViewCam update failed"),
+            QStringLiteral("ViewCam %1 could not start on this system (likely a missing "
+                           "or incompatible system library) and was NOT installed. "
+                           "You're still on your previous working version. "
+                           "See update.log or reinstall from viewcam.tech if this repeats.")
+                .arg(newVer));
+
+        const QString curVersionDir = vcam::resolveCurrent(root);
+        if (!curVersionDir.isEmpty() &&
+            QFileInfo(QDir(curVersionDir).absoluteFilePath(vcam::appExeName())).exists()) {
+            const QString curVer = QFileInfo(curVersionDir).fileName();
+            launchApp(curVersionDir, curVer);  // bring the still-working version back up
         } else {
-            logLine(QStringLiteral("no usable previous version to roll back to — "
-                                   "leaving current at %1").arg(newVer));
+            logLine(QStringLiteral("no previous version to relaunch — "
+                                   "current (%1) was never touched by this failed update")
+                        .arg(curVersionDir.isEmpty() ? QStringLiteral("<unset>") : curVersionDir));
         }
         return 1;
+    }
+
+    // 3) Verified — NOW activate current -> versions/<new>. Only reachable
+    //    once the exact bits about to become `current` have proven they boot.
+    QString actErr;
+    if (!vcam::activateVersion(root, newVer, &actErr)) {
+        logLine(QStringLiteral("activation failed after successful verify: %1").arg(actErr));
+        showErrorBox(QStringLiteral("ViewCam update failed"),
+                     QStringLiteral("ViewCam %1 verified OK but could not be activated: %2")
+                         .arg(newVer, actErr));
+        return 1;
+    }
+    logLine(QStringLiteral("activated current -> %1").arg(newVer));
+
+    // Record the rollback target for a later run.
+    if (!oldVersionDir.isEmpty()) {
+        QFile pf(QDir(root).absoluteFilePath(vcam::previousLinkName()));
+        if (pf.open(QIODevice::WriteOnly | QIODevice::Truncate)) {
+            pf.write(oldVersionDir.toUtf8());
+            pf.close();
+        }
     }
 
     // 5) Prune old versions (keep the new + its rollback target, max 2).
