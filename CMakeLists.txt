@@ -684,6 +684,26 @@ else()
         )
     endif()
 
+    # Ship the FFmpeg runtime next to lib/ (mirrors the Windows DLL bundling
+    # above — "windeployqt/the distro knows nothing about it"). System FFmpeg
+    # is NOT ABI-stable across a distro's own package upgrades: its SONAME
+    # bumps on every major release (e.g. libavcodec.so.62 -> .so.63 going
+    # from FFmpeg 8 to 9), which breaks an already-installed ViewCam the
+    # moment the system package updates out from under it. Bundle exactly
+    # what this binary resolved against at build time via ldd, rather than
+    # depending on the system copy staying put. LGPL-shared build only —
+    # dynamic linking (not static) keeps the proprietary app compliant.
+    if(VC_FFMPEG_FOUND)
+        add_custom_command(TARGET ${PROJECT_NAME} POST_BUILD
+            COMMAND ${CMAKE_COMMAND}
+                -DTARGET_BIN=$<TARGET_FILE:${PROJECT_NAME}>
+                -DDEST_DIR=${DEPLOY_LIB_DIR}
+                -DNAME_PATTERNS=avcodec,avutil,swscale,swresample
+                -P ${CMAKE_SOURCE_DIR}/cmake/copy_needed_libs.cmake
+            COMMENT "Bundling FFmpeg runtime libraries (H264 decode) into bin/lib/"
+        )
+    endif()
+
     # Generate launcher script at configure time
     file(WRITE "${DEPLOY_DIR}/viewcam.sh"
 [=[#!/bin/bash
