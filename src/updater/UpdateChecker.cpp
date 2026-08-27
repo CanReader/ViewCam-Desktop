@@ -35,7 +35,14 @@
 namespace {
 
 constexpr int CHECK_TIMEOUT_MS    = 8000;
-constexpr int DOWNLOAD_TIMEOUT_MS = 0;  // no transfer timeout while downloading
+// setTransferTimeout() is a STALL/inactivity timeout (aborts if no progress
+// for this long — see isTransient()'s OperationCanceledError handling below),
+// not a total-transfer-duration timer, so a large archive on a slow link is
+// fine as long as bytes keep trickling in. 0 disabled it entirely: a
+// connection that stays open but stops sending (no FIN/RST) left the
+// updater stuck in State::Downloading forever, with no timeout, no retry,
+// and no user-facing cancel.
+constexpr int DOWNLOAD_TIMEOUT_MS = 30000;
 
 // Bounded retry/backoff for TRANSIENT network failures (manifest + download).
 // 4xx and verify failures are permanent → never retried.
@@ -207,9 +214,29 @@ void UpdateChecker::onManifestReply(QNetworkReply *reply) {
         return;
     }
 
+    // QVersionNumber::fromString is a LENIENT PREFIX parser: it consumes the
+    // leading "major.minor.micro" digits and silently ignores everything
+    // after (that's what suffixIdx is for). remoteStr is untrusted network
+    // JSON, and it — not any canonicalized form of it — is later used as a
+    // filesystem path component (stagedArtifactName(), the extraction
+    // scratch dir, versionDir()). A manifest with e.g.
+    // "version": "99.0.0/../../../../.bashrc" parses as version 99.0.0 (so
+    // it's accepted as "newer") while carrying a path-traversal payload
+    // through verbatim — none of this is covered by the archive's Ed25519
+    // signature, so a compromised/MITM'd manifest host doesn't need the
+    // signing key at all to make the updater delete or write arbitrary
+    // paths. Reject outright unless the ENTIRE string is exactly the
+    // version number (suffixIdx == length) for every version field we
+    // parse from the manifest.
     qsizetype suffixIdx = 0;
     const QVersionNumber remote = QVersionNumber::fromString(remoteStr, &suffixIdx);
-    const QVersionNumber local  =
+    if (suffixIdx != remoteStr.size()) {
+        fail(QStringLiteral("manifest version field is not a clean version number: %1")
+                 .arg(remoteStr),
+             tr("Could not check for updates — bad manifest"));
+        return;
+    }
+    const QVersionNumber local =
         QVersionNumber::fromString(QLatin1String(VIEWCAM_VERSION_STRING), &suffixIdx);
 
     // Honor min_version: if our current version is older than the manifest's
@@ -218,6 +245,12 @@ void UpdateChecker::onManifestReply(QNetworkReply *reply) {
     // "is there a newer build" is remote vs local below.
     if (!minVerStr.isEmpty()) {
         const QVersionNumber minVer = QVersionNumber::fromString(minVerStr, &suffixIdx);
+        if (suffixIdx != minVerStr.size()) {
+            fail(QStringLiteral("manifest min_version field is not a clean version number: %1")
+                     .arg(minVerStr),
+                 tr("Could not check for updates — bad manifest"));
+            return;
+        }
         if (local < minVer) {
             VC_WARN("Current version {} is below manifest min_version {} — update required",
                     VIEWCAM_VERSION_STRING, minVerStr.toStdString());
@@ -293,7 +326,10 @@ void UpdateChecker::onManifestReply(QNetworkReply *reply) {
     m_expectedSize       = size;
     m_expectedSignature  = sig;
 
-    setLatestVersion(remoteStr);
+    // Defense in depth beyond the suffixIdx rejection above: store the
+    // canonicalized numeric form (used verbatim as a filesystem path
+    // component downstream), not the raw manifest string.
+    setLatestVersion(remote.normalized().toString());
     setNotesUrl(notesUrl);
     VC_INFO("Update available: {} -> {} ({}, {} bytes)", VIEWCAM_VERSION_STRING,
             remoteStr.toStdString(), key.toStdString(), size);
