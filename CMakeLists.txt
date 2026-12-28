@@ -704,6 +704,17 @@ else()
         )
     endif()
 
+    # Must run AFTER every plugin/QML copy above: bundles each Qt module that
+    # anything in the deployed tree links against (see the script for why).
+    add_custom_command(TARGET ${PROJECT_NAME} POST_BUILD
+        COMMAND ${CMAKE_COMMAND}
+            -DTARGET_BIN=$<TARGET_FILE:${PROJECT_NAME}>
+            -DDEPLOY_DIR=${DEPLOY_DIR}
+            -DDEST_DIR=${DEPLOY_LIB_DIR}
+            -P ${CMAKE_SOURCE_DIR}/cmake/bundle_qt_closure.cmake
+        COMMENT "Bundling Qt dependency closure of plugins/QML into bin/lib/"
+    )
+
     # Generate launcher script at configure time
     file(WRITE "${DEPLOY_DIR}/viewcam.sh"
 [=[#!/bin/bash
