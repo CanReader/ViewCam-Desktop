@@ -68,7 +68,7 @@ signals:
     // Emitted from the pipeline thread — connect with Auto/Queued to GUI.
     void previewReady(const QImage &image);
     void keyframeNeeded();
-    void vcamOpened(bool ok, const QString &devicePath);
+    void vcamOpened(bool ok, const QString &devicePath, const QString &error);
 
 private:
     void drain();

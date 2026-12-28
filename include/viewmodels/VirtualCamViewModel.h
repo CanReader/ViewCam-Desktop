@@ -14,6 +14,8 @@ class VirtualCamViewModel : public QObject {
     Q_PROPERTY(bool available READ available NOTIFY availableChanged)
     Q_PROPERTY(bool enabled READ enabled WRITE setEnabled NOTIFY enabledChanged)
     Q_PROPERTY(QString devicePath READ devicePath NOTIFY availableChanged)
+    // Why the backend could not be opened (empty when available / unknown).
+    Q_PROPERTY(QString error READ error NOTIFY availableChanged)
 
 public:
     explicit VirtualCamViewModel(QObject *parent = nullptr);
@@ -21,8 +23,10 @@ public:
     bool available() const { return m_available; }
     bool enabled() const { return m_enabled; }
     QString devicePath() const { return m_devicePath; }
+    QString error() const { return m_error; }
 
-    void setAvailable(bool available, const QString &devicePath = {});
+    void setAvailable(bool available, const QString &devicePath = {},
+                      const QString &error = {});
     void setEnabled(bool enabled);
 
 signals:
@@ -33,4 +37,5 @@ private:
     bool m_available = false;
     bool m_enabled = true;
     QString m_devicePath;
+    QString m_error;
 };

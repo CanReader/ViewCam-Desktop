@@ -4,11 +4,14 @@
 VirtualCamViewModel::VirtualCamViewModel(QObject *parent) : QObject(parent) {}
 
 void VirtualCamViewModel::setAvailable(bool available,
-                                       const QString &devicePath) {
-  if (m_available == available && m_devicePath == devicePath)
+                                       const QString &devicePath,
+                                       const QString &error) {
+  if (m_available == available && m_devicePath == devicePath &&
+      m_error == error)
     return;
   m_available = available;
   m_devicePath = devicePath;
+  m_error = error;
   if (!available && m_enabled) {
     m_enabled = false;
     emit enabledChanged();

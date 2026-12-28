@@ -452,7 +452,9 @@ Rectangle {
             }
             Text {
                 anchors.verticalCenter: parent.verticalCenter
-                text: AppController.virtualCam.available ? qsTr("Virtual camera ready · %1").arg(AppController.virtualCam.devicePath) : qsTr("Virtual camera inactive · 0 clients")
+                text: AppController.virtualCam.available ? qsTr("Virtual camera ready · %1").arg(AppController.virtualCam.devicePath)
+                    : AppController.virtualCam.error !== "" ? qsTr("Virtual camera inactive · %1").arg(AppController.virtualCam.error)
+                    : qsTr("Virtual camera inactive · 0 clients")
                 font.family: Theme.fontMono
                 font.pixelSize: 11
                 color: Theme.fg3
