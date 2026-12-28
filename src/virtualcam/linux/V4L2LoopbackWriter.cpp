@@ -380,44 +380,58 @@ void V4L2LoopbackWriter::writeFrame(const QImage &image) {
         w = rgb.width();
     }
 
-    if (!m_formatSet || w != m_requestedWidth || h != m_requestedHeight) {
+    // The output canvas is ALWAYS landscape 16:9, independent of the phone's
+    // orientation. Webcam consumers (Discord, Meet, Zoom) lay out a landscape
+    // tile and lock the device format on first open; a portrait phone frame
+    // used to become a portrait v4l2 format, and every later landscape frame
+    // was then letterboxed into a tall "column". Negotiate once and keep the
+    // format stable; frames are composited into it below.
+    if (!m_formatSet ||
+        (m_disabled && (w != m_requestedWidth || h != m_requestedHeight))) {
         m_requestedWidth = w;
         m_requestedHeight = h;
-        // A new requested size is a fresh chance: a format failure (e.g. a
-        // consumer briefly held a non-YUYV lock) must not permanently blank the
-        // vcam for the whole session — retry negotiation on every size change.
-        if (!setFormat(w, h)) {
+        const int cw = std::max(w, h) >= 1600 ? 1920 : 1280;
+        const int ch = cw * 9 / 16;
+        // A new source size is a fresh chance after a failed negotiation (e.g.
+        // a consumer briefly held a non-YUYV lock) — don't blank the vcam for
+        // the whole session.
+        if (!setFormat(cw, ch)) {
             m_disabled = true;
             VC_ERROR("Virtual camera format setup failed; retrying on next size change");
             return;
         }
         m_disabled = false;
     } else if (m_disabled) {
-        // Same size that previously failed to negotiate — keep skipping (a
-        // size change above is what triggers a retry).
         return;
     }
 
     if (w != m_width || h != m_height) {
-        // Letterbox: scale down to fit entirely within the target, centre
-        // on a black canvas.  Preserves full content when orientation
-        // differs (e.g. landscape frame inside portrait v4l2 format).
-        double scaleX = static_cast<double>(m_width) / w;
-        double scaleY = static_cast<double>(m_height) / h;
-        double scale  = std::min(scaleX, scaleY);
-        int fitW = static_cast<int>(w * scale);
+        // Fit the frame inside the canvas. A landscape frame fills it; a
+        // portrait one is centred over a blurred, darkened copy of itself
+        // (instead of black bars) so the tile reads as a normal landscape
+        // video rather than a thin column.
+        double scale = std::min(static_cast<double>(m_width) / w,
+                                static_cast<double>(m_height) / h);
+        int fitW = static_cast<int>(w * scale) & ~1;
         int fitH = static_cast<int>(h * scale);
-        if (fitW % 2 != 0) fitW--;
+        fitW = std::max(2, fitW);
+        fitH = std::max(2, fitH);
 
         QImage canvas(m_width, m_height, QImage::Format_RGB32);
-        canvas.fill(Qt::black);
-
-        QImage scaled = rgb.scaled(fitW, fitH, Qt::IgnoreAspectRatio, Qt::SmoothTransformation);
-
-        int offX = (m_width  - fitW) / 2;
-        int offY = (m_height - fitH) / 2;
         QPainter p(&canvas);
-        p.drawImage(offX, offY, scaled);
+        if (fitW < m_width - 1 || fitH < m_height - 1) {
+            // Cheap blur: shrink hard, then stretch back up with smoothing.
+            QImage tiny = rgb.scaled(std::max(2, m_width / 48), std::max(2, m_height / 48),
+                                     Qt::KeepAspectRatioByExpanding, Qt::SmoothTransformation);
+            QImage bg = tiny.scaled(m_width, m_height, Qt::KeepAspectRatioByExpanding,
+                                    Qt::SmoothTransformation);
+            p.drawImage((m_width - bg.width()) / 2, (m_height - bg.height()) / 2, bg);
+            p.fillRect(canvas.rect(), QColor(0, 0, 0, 110));
+        } else {
+            canvas.fill(Qt::black);
+        }
+        p.drawImage((m_width - fitW) / 2, (m_height - fitH) / 2,
+                    rgb.scaled(fitW, fitH, Qt::IgnoreAspectRatio, Qt::SmoothTransformation));
         p.end();
 
         rgb = canvas;
