@@ -530,8 +530,8 @@ void AppController::init() {
   m_pipeline->setPro(m_connection->pro());
 
   connect(m_pipeline.get(), &FramePipeline::vcamOpened, this,
-          [this](bool ok, const QString &devicePath) {
-            m_virtualCam->setAvailable(ok, devicePath);
+          [this](bool ok, const QString &devicePath, const QString &error) {
+            m_virtualCam->setAvailable(ok, devicePath, error);
             if (ok)
               VC_INFO("Virtual camera active");
             else

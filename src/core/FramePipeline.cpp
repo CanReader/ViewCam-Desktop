@@ -210,11 +210,14 @@ void FramePipeline::openVcam() {
     const bool ok = m_writer->open();
     m_vcamOpen = ok;
     QString devicePath;
+    QString error;
 #ifdef __linux__
     if (ok)
         devicePath = QString::fromStdString(m_writer->devicePath());
+    else
+        error = QString::fromStdString(m_writer->lastError());
 #endif
-    emit vcamOpened(ok, devicePath);
+    emit vcamOpened(ok, devicePath, error);
 }
 
 void FramePipeline::setAspectRatio(const QString &ratio) {

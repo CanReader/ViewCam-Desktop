@@ -20,6 +20,8 @@ public:
     void close();
     bool isOpen() const;
     std::string devicePath() const;
+    // Human-readable reason the last open() failed (empty on success).
+    std::string lastError() const { return m_lastError; }
     void setWatermarkEnabled(bool enabled) { m_watermarkEnabled = enabled; }
 
 public slots:
@@ -32,14 +34,18 @@ private:
     bool setFormat(int width, int height);
     bool adoptDriverFormat(const struct v4l2_format &fmt);
     void convertRgbToYuyv(const uchar *rgb, int width, int height);
+    void announceToPipeWire();
 
     int m_fd = -1;
     std::string m_devicePath;
+    std::string m_lastError;
     int m_width = 0;
     int m_height = 0;
     int m_requestedWidth = 0;
     int m_requestedHeight = 0;
     bool m_formatSet = false;
+    // Whether announceToPipeWire() already ran for the current open().
+    bool m_announced = false;
     bool m_disabled = false;
     // Set by ensureModuleLoaded(): whether v4l2loopback is present on the
     // system at all. Lets a load failure be attributed to "not installed"

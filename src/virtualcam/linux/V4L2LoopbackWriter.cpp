@@ -51,6 +51,7 @@ bool V4L2LoopbackWriter::open(const std::string &device) {
         return true;
     }
 
+    m_lastError.clear();
     std::string path = device;
     if (path.empty() && !detectDevice(path)) {
         if (!ensureModuleLoaded()) {
@@ -66,6 +67,7 @@ bool V4L2LoopbackWriter::open(const std::string &device) {
 
         if (!detectDevice(path)) {
             VC_ERROR("v4l2loopback module loaded but no device appeared");
+            m_lastError = "v4l2loopback loaded but no device appeared";
             reportVirtualCam("no_device");
             return false;
         }
@@ -74,12 +76,14 @@ bool V4L2LoopbackWriter::open(const std::string &device) {
     m_fd = ::open(path.c_str(), O_WRONLY);
     if (m_fd < 0) {
         VC_ERROR("Failed to open {}: {}", path, strerror(errno));
+        m_lastError = "Cannot open " + path + ": " + strerror(errno);
         reportVirtualCam(errno == EACCES ? "permission_denied" : "open_failed");
         return false;
     }
 
     m_devicePath = path;
     m_formatSet = false;
+    m_announced = false;
     m_disabled = false;
     VC_INFO("Virtual camera opened: {}", m_devicePath);
     reportVirtualCam("ok");
@@ -130,6 +134,7 @@ bool V4L2LoopbackWriter::ensureModuleLoaded() {
     if (modinfo.exitCode() != 0) {
         VC_ERROR("v4l2loopback is not installed. "
                  "Install it with: sudo pacman -S v4l2loopback-dkms");
+        m_lastError = "v4l2loopback is not installed";
         m_moduleInstalled = false;
         return false;
     }
@@ -137,24 +142,57 @@ bool V4L2LoopbackWriter::ensureModuleLoaded() {
 
     VC_INFO("Loading v4l2loopback module...");
 
-    QProcess pkexec;
-    pkexec.start("pkexec", {
-        "modprobe", "v4l2loopback",
-        "video_nr=10",
-        "card_label=ViewCam",
-        "exclusive_caps=1"
-    });
-    pkexec.waitForFinished(30000);
+    // Load the module AND persist it (modules-load.d + modprobe.d) in the
+    // same privileged call, so the password prompt happens once per machine
+    // instead of on every boot — the module otherwise vanishes on reboot and
+    // the next launch silently needs auth again.
+    static const char *kLoadAndPersist =
+        "modprobe v4l2loopback video_nr=10 card_label=ViewCam exclusive_caps=1"
+        " && mkdir -p /etc/modules-load.d /etc/modprobe.d"
+        " && echo v4l2loopback > /etc/modules-load.d/viewcam-v4l2loopback.conf"
+        " && echo 'options v4l2loopback video_nr=10 card_label=ViewCam"
+        " exclusive_caps=1' > /etc/modprobe.d/viewcam-v4l2loopback.conf"
+        " && mkdir -p /etc/udev/rules.d"
+        " && echo 'SUBSYSTEM==\"video4linux\", ATTR{name}==\"ViewCam\","
+        " RUN+=\"/bin/chgrp video /sys%p/uevent\","
+        " RUN+=\"/bin/chmod 0664 /sys%p/uevent\"'"
+        " > /etc/udev/rules.d/70-viewcam-v4l2loopback.rules"
+        " && udevadm control --reload"
+        " && udevadm trigger --subsystem-match=video4linux";
 
-    if (pkexec.exitCode() != 0) {
-        auto err = QString(pkexec.readAllStandardError()).trimmed();
-        VC_ERROR("Failed to load v4l2loopback: {}",
-                 err.isEmpty() ? "user cancelled or permission denied" : err.toStdString());
+    QProcess pkexec;
+    pkexec.start("pkexec", {"/bin/sh", "-c", kLoadAndPersist});
+    if (!pkexec.waitForStarted(5000)) {
+        VC_ERROR("Failed to load v4l2loopback: pkexec unavailable");
+        m_lastError = "pkexec not found. Run: sudo modprobe v4l2loopback "
+                      "card_label=ViewCam exclusive_caps=1";
         return false;
     }
+    pkexec.waitForFinished(120000);
 
-    VC_INFO("v4l2loopback module loaded successfully");
-    return true;
+    // modprobe may have succeeded even if persisting failed (e.g. read-only
+    // /etc) — the module being present is what matters for this session.
+    if (isModuleLoaded()) {
+        if (pkexec.exitCode() != 0)
+            VC_WARN("v4l2loopback loaded but boot config not written");
+        VC_INFO("v4l2loopback module loaded successfully");
+        return true;
+    }
+
+    auto err = QString(pkexec.readAllStandardError()).trimmed();
+    VC_ERROR("Failed to load v4l2loopback (pkexec exit {}): {}",
+             pkexec.exitCode(),
+             err.isEmpty() ? "user cancelled or permission denied" : err.toStdString());
+    // pkexec exits 127 when no polkit authentication agent is running —
+    // common on Hyprland/Sway/i3 where the agent isn't autostarted or has
+    // crashed. No password dialog can appear, so tell the user why.
+    if (pkexec.exitCode() == 127 || err.contains("authentication agent"))
+        m_lastError = "No password prompt available (polkit agent not "
+                      "running). Run: sudo modprobe v4l2loopback "
+                      "card_label=ViewCam exclusive_caps=1";
+    else
+        m_lastError = "Permission to load v4l2loopback was denied";
+    return false;
 }
 
 bool V4L2LoopbackWriter::detectDevice(std::string &path) {
@@ -424,5 +462,43 @@ void V4L2LoopbackWriter::writeFrame(const QImage &image) {
     } else if (static_cast<size_t>(written) != m_yuyvBuffer.size()) {
         VC_WARN("Short write to virtual camera: {} of {} bytes",
                 written, m_yuyvBuffer.size());
+    } else if (!m_announced) {
+        m_announced = true;
+        announceToPipeWire();
     }
+}
+
+// With exclusive_caps=1 the device only reports CAPTURE once a writer is
+// streaming. PipeWire (WirePlumber's v4l2 monitor) probes a device exactly
+// once, when udev announces it — at boot, before any writer — so it decides
+// "not a camera" and never creates a source node. Browsers that use the
+// PipeWire camera path (Chromium/Brave ≥ ~M140) then never list ViewCam,
+// even while frames flow. A synthetic udev remove+add after the first frame
+// makes the monitor re-probe and see CAPTURE. (A "change" event does not
+// trigger a re-probe — verified.) The uevent file is root-only by default;
+// the udev rule installed by ensureModuleLoaded() grants the video group.
+// Best-effort: failure only costs PipeWire visibility, never the stream.
+void V4L2LoopbackWriter::announceToPipeWire() {
+    const std::string node =
+        std::filesystem::path(m_devicePath).filename().string();
+    const std::string uevent = "/sys/class/video4linux/" + node + "/uevent";
+
+    int fd = ::open(uevent.c_str(), O_WRONLY);
+    if (fd < 0) {
+        VC_DEBUG("Cannot re-announce {} to PipeWire: {}", node, strerror(errno));
+        return;
+    }
+    bool ok = ::write(fd, "remove", 6) == 6;
+    ::close(fd);
+    // Give udev a moment so the monitor sees remove and add as two events.
+    std::this_thread::sleep_for(std::chrono::milliseconds(200));
+    fd = ::open(uevent.c_str(), O_WRONLY);
+    if (fd >= 0) {
+        ok = ::write(fd, "add", 3) == 3 && ok;
+        ::close(fd);
+    }
+    if (ok)
+        VC_INFO("Re-announced {} so PipeWire exposes it as a camera", node);
+    else
+        VC_WARN("Failed to re-announce {} to PipeWire", node);
 }
