@@ -654,8 +654,10 @@ else()
     # Copy GL + Wayland integration plugins. WITHOUT xcbglintegrations the bundled
     # Qt cannot create an OpenGL context on X11/XWayland ("neither GLX nor EGL are
     # enabled") and Qt Quick aborts ("Failed to create RHI"). The wayland-* dirs let
-    # it run as a native Wayland client instead of falling back to xcb.
+    # it run as a native Wayland client instead of falling back to xcb. tls is
+    # required for HTTPS (update checks fail without it).
     set(_qt_integration_plugin_dirs
+        tls
         xcbglintegrations
         wayland-shell-integration
         wayland-graphics-integration-client
